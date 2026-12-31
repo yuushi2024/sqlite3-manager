@@ -183,8 +183,12 @@ def row_identifier_column(
 ) -> str | None:
     """Return the column that identifies exactly one row of *table*.
 
-    This is the single-column primary key when :func:`primary_key_column`
-    accepts it, otherwise an unshadowed rowid alias.  ``None`` means no
+    An unshadowed rowid alias is preferred when one exists: declared-key
+    values pass through ``str()`` for display, so distinct keys such as the
+    integer ``1`` and the text ``'1'`` in a typeless primary key would
+    collide into one fetched id and could delete the wrong row.  The
+    single-column primary key (when :func:`primary_key_column` accepts it,
+    e.g. in a ``WITHOUT ROWID`` table) is the fallback.  ``None`` means no
     single column can target a row safely; editing and deleting must be
     refused rather than guessing (a declared column that merely happens to
     be called ``rowid`` can repeat across rows).
@@ -192,25 +196,33 @@ def row_identifier_column(
     if columns is None:
         columns = table_columns(conn, table)
     candidates: list[str] = []
-    pk = primary_key_column(columns)
-    if pk is not None:
-        candidates.append(pk)
-    alias = rowid_alias(conn, table, columns)
-    if alias is not None and alias not in candidates:
-        candidates.append(alias)
-    # rowid_alias returns the first unshadowed alias; also consider later
-    # aliases in case the first fails data verification, e.g. a generated
-    # column named ``_rowid_`` -- normally already excluded by name, but the
-    # verification below is the real guard.)
     if not _is_without_rowid(conn, table):
         declared = _declared_column_names(conn, table, columns)
-        for extra in ROWID_ALIASES:
-            if extra not in declared and extra not in candidates:
-                candidates.append(extra)
+        for alias_name in ROWID_ALIASES:
+            if alias_name not in declared:
+                candidates.append(alias_name)
+    pk = primary_key_column(columns)
+    if pk is not None and pk not in candidates:
+        candidates.append(pk)
     for candidate in candidates:
         if _candidate_is_unique(conn, table, candidate):
             return candidate
     return None
+
+
+def _execute_and_count(
+    conn: sqlite3.Connection, sql: str, params: Sequence[Any]
+) -> int:
+    """Execute a mutating statement and return its affected-row count.
+
+    The cursor is drained before ``rowcount`` is read: under
+    ``PRAGMA count_changes=ON`` the driver yields one result row per changed
+    row and ``rowcount`` stays 0 until the result set is consumed, which
+    would falsely look like "no row matched".
+    """
+    cur = conn.execute(sql, params)
+    cur.fetchall()
+    return cur.rowcount
 
 
 def update_row_cell(
@@ -238,8 +250,7 @@ def update_row_cell(
         f"SET {quote_identifier(column)} = ? "
         f"WHERE {quote_identifier(ident)} = ?"
     )
-    cur = conn.execute(sql, (value, row_id))
-    if cur.rowcount != 1:
+    if _execute_and_count(conn, sql, (value, row_id)) != 1:
         raise ValueError(
             "対象の行を1件だけ特定できませんでした。表示を更新してから再試行してください"
         )
@@ -264,13 +275,31 @@ def delete_row_ids(
             "このテーブルでは行を一意に特定できないため、削除できません"
         )
     ids = list(row_ids)
-    sql = (
-        f"DELETE FROM {quote_identifier(table)} "
-        f"WHERE {quote_identifier(ident)} = ?"
-    )
+    table_q = quote_identifier(table)
+    ident_q = quote_identifier(ident)
+    # Every requested id must match exactly one row before anything is
+    # deleted, so a stale or type-mismatched id cannot silently delete
+    # zero rows (or leave a partial multi-delete behind).
     for row_id in ids:
-        cur = conn.execute(sql, (row_id,))
-        if cur.rowcount != 1:
+        matched = conn.execute(
+            f"SELECT COUNT(*) FROM {table_q} WHERE {ident_q} = ?", (row_id,)
+        ).fetchone()[0]
+        if matched != 1:
+            raise ValueError(
+                "対象の行を1件だけ特定できませんでした。表示を更新してから再試行してください"
+            )
+    sql = f"DELETE FROM {table_q} WHERE {ident_q} = ?"
+    for row_id in ids:
+        affected = _execute_and_count(conn, sql, (row_id,))
+        if affected == 1:
+            continue
+        # Zero affected is acceptable only when an earlier delete in this
+        # batch already removed the row (ON DELETE CASCADE from a selected
+        # parent); the row being present but unmatched is still an error.
+        remaining = conn.execute(
+            f"SELECT COUNT(*) FROM {table_q} WHERE {ident_q} = ?", (row_id,)
+        ).fetchone()[0]
+        if affected != 0 or remaining != 0:
             raise ValueError(
                 "対象の行を1件だけ特定できませんでした。表示を更新してから再試行してください"
             )
@@ -377,7 +406,23 @@ def split_statements(sql: str) -> list[str]:
     statements: list[str] = []
     buffer = ""
     def has_sql(fragment: str) -> bool:
-        return not re.fullmatch(r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?(?:\*/|$)|;)*", fragment, re.DOTALL)
+        # Anything besides whitespace, comments and semicolons counts as SQL.
+        # Scan explicitly: a block-comment regex alternative that may also
+        # end at end-of-string can be made, by backtracking, to swallow the
+        # real SQL following the first ``*/`` and discard the statement.
+        i = 0
+        while i < len(fragment):
+            if fragment[i].isspace() or fragment[i] == ";":
+                i += 1
+            elif fragment.startswith("--", i):
+                newline = fragment.find("\n", i)
+                i = len(fragment) if newline == -1 else newline + 1
+            elif fragment.startswith("/*", i):
+                end = fragment.find("*/", i + 2)
+                i = len(fragment) if end == -1 else end + 2
+            else:
+                return True
+        return False
 
     for char in sql:
         buffer += char

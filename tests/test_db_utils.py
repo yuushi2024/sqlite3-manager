@@ -195,6 +195,21 @@ class SplitStatementsTests(unittest.TestCase):
         self.assertEqual(db_utils.split_statements(trigger + " SELECT 1;"), [trigger, "SELECT 1;"])
 
 
+
+    def test_leading_block_comment_keeps_statement(self):
+        # A statement after a block comment must not be discarded as if the
+        # comment ran to end-of-string.
+        self.assertEqual(
+            db_utils.split_statements("/* note */ DELETE FROM t;"),
+            ["/* note */ DELETE FROM t;"],
+        )
+        self.assertEqual(
+            db_utils.split_statements("/* a */ /* b */ SELECT 1;"),
+            ["/* a */ /* b */ SELECT 1;"],
+        )
+        self.assertEqual(db_utils.split_statements("/* only a comment */"), [])
+        self.assertEqual(db_utils.split_statements("/* unterminated"), [])
+
 class ExportCsvTests(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(":memory:")
@@ -429,6 +444,10 @@ class RowMutationSqlTests(unittest.TestCase):
                 db_utils.delete_row_ids(self.conn, table, ["k1"], columns=cols)
             self.assertEqual(self._names(table), ["a", "b"], table)
 
+    @unittest.skipUnless(
+        sqlite3.sqlite_version_info >= (3, 31),
+        "generated columns require SQLite 3.31+",
+    )
     def test_generated_rowid_column_not_used_as_identifier(self):
         # PRAGMA table_info omits generated columns, but a generated column
         # named _rowid_ holding the same value on every row must never be
@@ -559,6 +578,80 @@ class RowMutationSqlTests(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT name FROM pk_table WHERE id = 7").fetchone()[0],
             "old",
+        )
+
+
+    def test_typeless_pk_mixed_types_uses_rowid(self):
+        # Integer 1 and text '1' are distinct typeless-PK keys, but str()
+        # makes their fetched ids collide; the rowid must be used so that
+        # deleting the first row cannot remove the second instead.
+        self.conn.execute(
+            "CREATE TABLE typeless_pk (id PRIMARY KEY NOT NULL, name TEXT)"
+        )
+        self.conn.executemany(
+            "INSERT INTO typeless_pk VALUES (?, ?)", [(1, "int"), ("1", "text")]
+        )
+        self.conn.commit()
+        cols = self._cols("typeless_pk")
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "typeless_pk", cols),
+            "_rowid_",
+        )
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "typeless_pk", cols
+        )
+        self.assertEqual(ids, ["1", "2"])
+        db_utils.delete_row_ids(self.conn, "typeless_pk", [ids[0]], columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT id, typeof(id), name FROM typeless_pk"
+            ).fetchall(),
+            [("1", "text", "text")],
+        )
+
+    def test_count_changes_pragma_mutations(self):
+        # Under PRAGMA count_changes=ON, rowcount is only final after the
+        # cursor is drained; updates/deletes must not look like 0 matches.
+        self.conn.execute("PRAGMA count_changes=ON")
+        cols = self._cols("pk_table")
+        db_utils.update_row_cell(
+            self.conn, "pk_table", "name", "7", "new", columns=cols
+        )
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT name FROM pk_table WHERE id = 7").fetchone()[0],
+            "new",
+        )
+        db_utils.delete_row_ids(self.conn, "pk_table", ["7"], columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM pk_table").fetchone()[0], 0
+        )
+
+    def test_fk_cascade_delete_parent_and_child(self):
+        # Deleting a selected parent cascades to its selected child; the
+        # child's own delete then affects 0 rows because it is already gone,
+        # which must not roll back the whole batch.
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute(
+            "CREATE TABLE fk_tree (id INTEGER PRIMARY KEY, "
+            "parent_id INTEGER REFERENCES fk_tree(id) ON DELETE CASCADE, "
+            "name TEXT)"
+        )
+        self.conn.executemany(
+            "INSERT INTO fk_tree VALUES (?, ?, ?)",
+            [(1, None, "parent"), (2, 1, "child")],
+        )
+        self.conn.commit()
+        cols = self._cols("fk_tree")
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "fk_tree", cols
+        )
+        db_utils.delete_row_ids(self.conn, "fk_tree", ids, columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM fk_tree").fetchone()[0], 0
         )
 
 if __name__ == "__main__":
