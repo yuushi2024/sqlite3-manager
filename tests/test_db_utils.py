@@ -225,11 +225,11 @@ class ExportCsvTests(unittest.TestCase):
 
 
 class RowMutationSqlTests(unittest.TestCase):
-    """Mirror the UPDATE/DELETE SQL the GUI builds to prove row targeting works.
+    """Exercise the same UPDATE/DELETE helpers the GUI calls.
 
-    The GUI cannot run headlessly (no Tk display), so these tests reproduce the
-    exact statements it issues, including the rowid fallback for tables without
-    a primary key.
+    The GUI cannot run headlessly (no Tk display), so these tests drive
+    ``db_utils.update_row_cell`` / ``delete_row_ids`` directly, including
+    the rowid fallback for tables whose primary key cannot identify a row.
     """
 
     def setUp(self):
@@ -238,16 +238,52 @@ class RowMutationSqlTests(unittest.TestCase):
         self.conn.execute("INSERT INTO pk_table VALUES (7, 'old')")
         self.conn.execute("CREATE TABLE nopk (name TEXT)")
         self.conn.executemany("INSERT INTO nopk VALUES (?)", [("a",), ("b",), ("c",)])
+        # Nullable TEXT primary key: SQLite allows multiple NULL keys, so
+        # this key cannot identify a row; the rowid must be used instead.
+        self.conn.execute("CREATE TABLE nullable_pk (id TEXT PRIMARY KEY, name TEXT)")
+        self.conn.executemany(
+            "INSERT INTO nullable_pk VALUES (?, ?)",
+            [(None, "a"), (None, "b"), ("None", "c")],
+        )
+        # A declared column named "rowid" shadows that alias; _rowid_ is the
+        # unshadowed implicit-rowid alias here.  Both rows share rowid='x'.
+        self.conn.execute("CREATE TABLE shadow_rowid (rowid TEXT, name TEXT)")
+        self.conn.executemany(
+            "INSERT INTO shadow_rowid VALUES (?, ?)", [("x", "a"), ("x", "b")]
+        )
+        # Every rowid alias shadowed by a declared column: no identifier.
+        self.conn.execute(
+            'CREATE TABLE shadow_all ("rowid" TEXT, "_rowid_" TEXT, "oid" TEXT, name TEXT)'
+        )
+        self.conn.execute(
+            "INSERT INTO shadow_all VALUES ('r1', 'u1', 'o1', 'a')"
+        )
+        # WITHOUT ROWID with a composite key: no rowid and no single-column key.
+        self.conn.execute(
+            "CREATE TABLE wr_composite (a TEXT, b TEXT, name TEXT, "
+            "PRIMARY KEY (a, b)) WITHOUT ROWID"
+        )
+        self.conn.execute("INSERT INTO wr_composite VALUES ('k1', 'k2', 'a')")
         self.conn.commit()
 
     def tearDown(self):
         self.conn.close()
 
+    def _cols(self, table):
+        return db_utils.table_columns(self.conn, table)
+
+    def _names(self, table):
+        return [
+            r[0]
+            for r in self.conn.execute(
+                f"SELECT name FROM {db_utils.quote_identifier(table)}"
+            )
+        ]
+
     def test_update_by_primary_key(self):
-        table = db_utils.quote_identifier("pk_table")
-        sql = (f"UPDATE {table} SET {db_utils.quote_identifier('name')} = ? "
-               f"WHERE {db_utils.quote_identifier('id')} = ?")
-        self.conn.execute(sql, ("new", "7"))
+        db_utils.update_row_cell(
+            self.conn, "pk_table", "name", "7", "new", columns=self._cols("pk_table")
+        )
         self.conn.commit()
         self.assertEqual(
             self.conn.execute("SELECT name FROM pk_table WHERE id = 7").fetchone()[0],
@@ -255,24 +291,117 @@ class RowMutationSqlTests(unittest.TestCase):
         )
 
     def test_update_by_rowid_when_no_pk(self):
-        # The GUI keys rows on `rowid` for tables without a primary key.
-        table = db_utils.quote_identifier("nopk")
-        sql = f"UPDATE {table} SET {db_utils.quote_identifier('name')} = ? WHERE rowid = ?"
-        self.conn.execute(sql, ("z", "2"))
-        self.conn.commit()
-        self.assertEqual(
-            [r[0] for r in self.conn.execute("SELECT name FROM nopk ORDER BY rowid")],
-            ["a", "z", "c"],
+        cols = self._cols("nopk")
+        _rows, ids, _total, _page = db_utils.fetch_table_page(self.conn, "nopk", cols)
+        db_utils.update_row_cell(
+            self.conn, "nopk", "name", ids[1], "z", columns=cols
         )
+        self.conn.commit()
+        self.assertEqual(self._names("nopk"), ["a", "z", "c"])
 
     def test_delete_by_rowid_when_no_pk(self):
-        table = db_utils.quote_identifier("nopk")
-        self.conn.execute(f"DELETE FROM {table} WHERE rowid = ?", ("2",))
+        cols = self._cols("nopk")
+        _rows, ids, _total, _page = db_utils.fetch_table_page(self.conn, "nopk", cols)
+        db_utils.delete_row_ids(self.conn, "nopk", [ids[1]], columns=cols)
+        self.conn.commit()
+        self.assertEqual(self._names("nopk"), ["a", "c"])
+
+    def test_nullable_primary_key_uses_rowid(self):
+        cols = self._cols("nullable_pk")
+        # A nullable TEXT PK is treated as non-unique and falls back to rowid.
+        self.assertIsNone(db_utils.primary_key_column(cols))
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "nullable_pk", cols), "_rowid_"
+        )
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "nullable_pk", cols
+        )
+        self.assertEqual(ids, ["1", "2", "3"])
+        # The second NULL-key row (and only it) is updated...
+        db_utils.update_row_cell(
+            self.conn, "nullable_pk", "name", ids[1], "B", columns=cols
+        )
+        # ...and the row whose key is the literal text "None" keeps its own id.
+        db_utils.update_row_cell(
+            self.conn, "nullable_pk", "name", ids[2], "C", columns=cols
+        )
         self.conn.commit()
         self.assertEqual(
-            [r[0] for r in self.conn.execute("SELECT name FROM nopk ORDER BY rowid")],
-            ["a", "c"],
+            [
+                r[0]
+                for r in self.conn.execute("SELECT name FROM nullable_pk ORDER BY rowid")
+            ],
+            ["a", "B", "C"],
         )
+        # Deleting by rowid removes exactly the targeted NULL-key row.
+        db_utils.delete_row_ids(self.conn, "nullable_pk", [ids[0]], columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            [
+                r[0]
+                for r in self.conn.execute("SELECT name FROM nullable_pk ORDER BY rowid")
+            ],
+            ["B", "C"],
+        )
+
+    def test_rowid_shadowing_uses_unshadowed_alias(self):
+        cols = self._cols("shadow_rowid")
+        # "rowid" names a declared column here; _rowid_ is the hidden rowid.
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "shadow_rowid", cols), "_rowid_"
+        )
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "shadow_rowid", cols
+        )
+        # Fetched ids come from the implicit rowid, not the duplicated 'x'.
+        self.assertEqual(ids, ["1", "2"])
+        db_utils.update_row_cell(
+            self.conn, "shadow_rowid", "name", ids[1], "B", columns=cols
+        )
+        self.conn.commit()
+        self.assertEqual(self._names("shadow_rowid"), ["a", "B"])
+        db_utils.delete_row_ids(
+            self.conn, "shadow_rowid", [ids[0]], columns=cols
+        )
+        self.conn.commit()
+        self.assertEqual(self._names("shadow_rowid"), ["B"])
+
+    def test_all_rowid_aliases_shadowed_refuses_mutation(self):
+        cols = self._cols("shadow_all")
+        self.assertIsNone(
+            db_utils.row_identifier_column(self.conn, "shadow_all", cols)
+        )
+        rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "shadow_all", cols
+        )
+        # The row still displays, but its id cannot target a mutation.
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(ids[0].startswith("__unidentifiable__:"))
+        with self.assertRaises(ValueError):
+            db_utils.update_row_cell(
+                self.conn, "shadow_all", "name", ids[0], "x", columns=cols
+            )
+        with self.assertRaises(ValueError):
+            db_utils.delete_row_ids(
+                self.conn, "shadow_all", ids, columns=cols
+            )
+        self.assertEqual(self._names("shadow_all"), ["a"])
+
+    def test_without_rowid_composite_pk_refuses_mutation(self):
+        cols = self._cols("wr_composite")
+        self.assertIsNone(
+            db_utils.row_identifier_column(self.conn, "wr_composite", cols)
+        )
+        rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "wr_composite", cols
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(ids[0].startswith("__unidentifiable__:"))
+        with self.assertRaises(ValueError):
+            db_utils.update_row_cell(
+                self.conn, "wr_composite", "name", ids[0], "x", columns=cols
+            )
+        self.assertEqual(self._names("wr_composite"), ["a"])
 
 
 if __name__ == "__main__":

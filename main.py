@@ -113,6 +113,7 @@ class ModernSQLiteStudio:
         self.conn = None
         self.current_table = None
         self.primary_key = None
+        self.row_identifier = None
         self.page_size = 100
         self.current_page = 0
         self.table_meta = []
@@ -332,6 +333,7 @@ class ModernSQLiteStudio:
             self.lbl_status.config(text=f"接続中: {filename}")
             self.current_table = None
             self.primary_key = None
+            self.row_identifier = None
             self.table_meta = []
             self.tree.delete(*self.tree.get_children())
             self.refresh_sidebar()
@@ -360,6 +362,7 @@ class ModernSQLiteStudio:
 
         self.table_meta = db_utils.table_columns(self.conn, self.current_table)
         self.primary_key = db_utils.primary_key_column(self.table_meta)
+        self.row_identifier = db_utils.row_identifier_column(self.conn, self.current_table, self.table_meta)
 
         self.load_data()
 
@@ -442,16 +445,17 @@ class ModernSQLiteStudio:
             new_val = dlg.result[col_name]
             if new_val == current_val: return
 
-            # 主キーが無いテーブルでも編集できるよう、行の識別には rowid を使う
-            row_key = self.primary_key if self.primary_key else "rowid"
             try:
-                table = db_utils.quote_identifier(self.current_table)
-                sql = (f"UPDATE {table} SET {db_utils.quote_identifier(col_name)} = ? "
-                       f"WHERE {db_utils.quote_identifier(row_key)} = ?")
-                self.conn.execute(sql, (new_val, item_id))
+                # 行の特定は db_utils に任せ、取得時と同じ識別子で更新する。
+                # 一意に特定できないテーブルでは ValueError で拒否される。
+                db_utils.update_row_cell(
+                    self.conn, self.current_table, col_name, item_id, new_val,
+                    columns=self.table_meta,
+                )
                 self.conn.commit()
                 self.load_data()
             except Exception as e:
+                self.conn.rollback()
                 messagebox.showerror("エラー", str(e))
 
     def delete_row(self):
@@ -459,15 +463,15 @@ class ModernSQLiteStudio:
         if not sel: return
 
         if messagebox.askyesno("確認", f"選択した {len(sel)} 件のデータを削除しますか？"):
-            row_key = self.primary_key if self.primary_key else "rowid"
             try:
-                table = db_utils.quote_identifier(self.current_table)
-                sql = f"DELETE FROM {table} WHERE {db_utils.quote_identifier(row_key)} = ?"
-                for iid in sel:
-                    self.conn.execute(sql, (iid,))
+                db_utils.delete_row_ids(
+                    self.conn, self.current_table, sel, columns=self.table_meta
+                )
                 self.conn.commit()
                 self.load_data()
             except Exception as e:
+                # 部分的に削除されたまま未コミットで残らないよう戻す。
+                self.conn.rollback()
                 messagebox.showerror("エラー", str(e))
 
     def run_sql(self):
