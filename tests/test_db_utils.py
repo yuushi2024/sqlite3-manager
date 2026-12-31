@@ -404,5 +404,162 @@ class RowMutationSqlTests(unittest.TestCase):
         self.assertEqual(self._names("wr_composite"), ["a"])
 
 
+    def test_without_rowid_comment_between_keywords_refuses_mutation(self):
+        # SQLite accepts comments between WITHOUT and ROWID; the detection
+        # must not be fooled into offering a nonexistent rowid alias.
+        self.conn.execute(
+            "CREATE TABLE wr_comment (a TEXT, b TEXT, name TEXT, "
+            "PRIMARY KEY (a, b)) WITHOUT /* note */ ROWID"
+        )
+        self.conn.execute(
+            "CREATE TABLE wr_line_comment (a TEXT, b TEXT, name TEXT, "
+            "PRIMARY KEY (a, b)) WITHOUT -- note\nROWID"
+        )
+        for table in ("wr_comment", "wr_line_comment"):
+            self.conn.executemany(
+                f"INSERT INTO {table} VALUES (?, ?, ?)",
+                [("k1", "k2", "a"), ("k1", "k3", "b")],
+            )
+            self.conn.commit()
+            cols = self._cols(table)
+            self.assertIsNone(
+                db_utils.row_identifier_column(self.conn, table, cols), table
+            )
+            with self.assertRaises(ValueError):
+                db_utils.delete_row_ids(self.conn, table, ["k1"], columns=cols)
+            self.assertEqual(self._names(table), ["a", "b"], table)
+
+    def test_generated_rowid_column_not_used_as_identifier(self):
+        # PRAGMA table_info omits generated columns, but a generated column
+        # named _rowid_ holding the same value on every row must never be
+        # used to target a row: deleting by it would delete every row.
+        self.conn.execute(
+            "CREATE TABLE gen_rowid (name TEXT, "
+            "\"_rowid_\" TEXT GENERATED ALWAYS AS ('same') VIRTUAL)"
+        )
+        self.conn.executemany(
+            "INSERT INTO gen_rowid (name) VALUES (?)", [("a",), ("b",)]
+        )
+        self.conn.commit()
+        cols = self._cols("gen_rowid")
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "gen_rowid", cols), "rowid"
+        )
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "gen_rowid", cols
+        )
+        self.assertEqual(ids, ["1", "2"])
+        db_utils.delete_row_ids(self.conn, "gen_rowid", [ids[0]], columns=cols)
+        self.conn.commit()
+        self.assertEqual(self._names("gen_rowid"), ["b"])
+
+    def test_temp_without_rowid_composite_refuses_mutation(self):
+        # A TEMP table shadows a main table of the same name; detecting
+        # WITHOUT ROWID must look at the TEMP table, not the main one.
+        self.conn.execute("CREATE TABLE temp_shadow (a TEXT, name TEXT)")
+        self.conn.executemany(
+            "INSERT INTO temp_shadow VALUES (?, ?)", [("m1", "main1"), ("m2", "main2")]
+        )
+        self.conn.commit()
+        self.conn.execute(
+            "CREATE TEMP TABLE temp_shadow (a TEXT, b TEXT, name TEXT, "
+            "PRIMARY KEY (a, b)) WITHOUT ROWID"
+        )
+        self.conn.executemany(
+            "INSERT INTO temp.temp_shadow VALUES (?, ?, ?)",
+            [("k1", "k2", "x"), ("k1", "k3", "y")],
+        )
+        cols = self._cols("temp_shadow")
+        self.assertIsNone(
+            db_utils.row_identifier_column(self.conn, "temp_shadow", cols)
+        )
+        with self.assertRaises(ValueError):
+            db_utils.delete_row_ids(
+                self.conn, "temp_shadow", ["k1"], columns=cols
+            )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM temp.temp_shadow").fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM main.temp_shadow").fetchone()[0],
+            2,
+        )
+
+    def test_temp_without_rowid_single_pk_uses_pk(self):
+        self.conn.execute("CREATE TABLE temp_shadow (a TEXT, name TEXT)")
+        self.conn.executemany(
+            "INSERT INTO temp_shadow VALUES (?, ?)", [("m1", "main1"), ("m2", "main2")]
+        )
+        self.conn.commit()
+        self.conn.execute(
+            "CREATE TEMP TABLE temp_shadow (a TEXT PRIMARY KEY, name TEXT) "
+            "WITHOUT ROWID"
+        )
+        self.conn.executemany(
+            "INSERT INTO temp.temp_shadow VALUES (?, ?)", [("t1", "x"), ("t2", "y")]
+        )
+        cols = self._cols("temp_shadow")
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "temp_shadow", cols), "a"
+        )
+        db_utils.delete_row_ids(self.conn, "temp_shadow", ["t1"], columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            [r[0] for r in self.conn.execute("SELECT a FROM temp.temp_shadow")],
+            ["t2"],
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM main.temp_shadow").fetchone()[0],
+            2,
+        )
+
+    def test_integer_primary_key_desc_falls_back_to_rowid(self):
+        # INTEGER PRIMARY KEY DESC is not a rowid alias (legacy quirk) and
+        # its column can hold many NULLs, so it cannot identify a row here;
+        # fetched ids must come from the implicit rowid instead.
+        self.conn.execute(
+            "CREATE TABLE ipk_desc (id INTEGER PRIMARY KEY DESC, name TEXT)"
+        )
+        self.conn.executemany(
+            "INSERT INTO ipk_desc VALUES (NULL, ?)", [("a",), ("b",)]
+        )
+        self.conn.execute("INSERT INTO ipk_desc VALUES (7, 'c')")
+        self.conn.commit()
+        cols = self._cols("ipk_desc")
+        self.assertEqual(
+            db_utils.row_identifier_column(self.conn, "ipk_desc", cols), "_rowid_"
+        )
+        _rows, ids, _total, _page = db_utils.fetch_table_page(
+            self.conn, "ipk_desc", cols
+        )
+        self.assertEqual(ids, ["1", "2", "3"])
+        db_utils.delete_row_ids(self.conn, "ipk_desc", [ids[1]], columns=cols)
+        self.conn.commit()
+        self.assertEqual(
+            [
+                r[0]
+                for r in self.conn.execute("SELECT name FROM ipk_desc ORDER BY rowid")
+            ],
+            ["a", "c"],
+        )
+
+    def test_mutation_requires_exactly_one_row(self):
+        # A target that matches nothing (stale id, type mismatch) must fail
+        # loudly instead of silently changing zero rows.
+        cols = self._cols("pk_table")
+        with self.assertRaises(ValueError):
+            db_utils.update_row_cell(
+                self.conn, "pk_table", "name", "999", "new", columns=cols
+            )
+        self.conn.rollback()
+        with self.assertRaises(ValueError):
+            db_utils.delete_row_ids(self.conn, "pk_table", ["999"], columns=cols)
+        self.conn.rollback()
+        self.assertEqual(
+            self.conn.execute("SELECT name FROM pk_table WHERE id = 7").fetchone()[0],
+            "old",
+        )
+
 if __name__ == "__main__":
     unittest.main()

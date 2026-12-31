@@ -79,16 +79,85 @@ def primary_key_column(columns: Sequence[tuple]) -> str | None:
 ROWID_ALIASES = ("_rowid_", "rowid", "oid")
 
 
+def _table_sql(conn: sqlite3.Connection, table: str) -> str | None:
+    """Return the CREATE TABLE sql for *table* as unqualified names resolve it.
+
+    A TEMP table shadows a main-schema table of the same name, so
+    ``sqlite_temp_master`` is checked first; looking only at ``main`` would
+    misjudge a TEMP ``WITHOUT ROWID`` table that shadows a rowid table.
+    """
+    for schema in ("sqlite_temp_master", "sqlite_master"):
+        row = conn.execute(
+            f"SELECT sql FROM {schema} WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if row and row[0]:
+            return row[0]
+    return None
+
+
 def _is_without_rowid(conn: sqlite3.Connection, table: str) -> bool:
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table,),
-    ).fetchone()
-    if not row or not row[0]:
+    sql_text = _table_sql(conn, table)
+    if not sql_text:
         return False
-    # Ignore string literals so a DEFAULT 'WITHOUT ROWID' cannot mislead us.
-    sql = re.sub(r"'(?:[^']|'')*'", "''", row[0])
+    # Ignore string literals, block comments and line comments so neither a
+    # DEFAULT 'WITHOUT ROWID' nor a comment inside the keywords can mislead
+    # us: SQLite accepts e.g. ``) WITHOUT /* note */ ROWID``.
+    sql = re.sub(
+        r"'(?:[^']|'')*'|/\*.*?\*/|--[^\n]*",
+        " ",
+        sql_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     return re.search(r"\bWITHOUT\s+ROWID\b", sql, re.IGNORECASE) is not None
+
+
+def _declared_column_names(
+    conn: sqlite3.Connection, table: str, columns: Sequence[tuple] | None
+) -> set[str]:
+    """Lowercased names of every declared column of *table*.
+
+    ``PRAGMA table_xinfo`` is used in addition to the ``table_info`` rows the
+    caller passes, because ``table_info`` omits generated columns: a
+    generated column called ``_rowid_`` would otherwise look like the
+    implicit rowid while actually holding the same data value on many rows.
+    """
+    names = {str(col[1]).lower() for col in columns} if columns else set()
+    try:
+        xinfo = conn.execute(
+            f"PRAGMA table_xinfo({quote_identifier(table)})"
+        ).fetchall()
+    except sqlite3.Error:
+        return names
+    names.update(str(col[1]).lower() for col in xinfo)
+    return names
+
+
+def _candidate_is_unique(conn: sqlite3.Connection, table: str, expr: str) -> bool:
+    """Return True when *expr* can identify exactly one row of *table*.
+
+    Schema heuristics alone miss cases such as ``INTEGER PRIMARY KEY DESC``
+    (not a rowid alias, and its column can hold many NULLs) or a generated
+    column shadowing a rowid alias with a repeated value.  So the candidate
+    is verified against the actual data: no NULLs and no duplicates.  A
+    candidate that cannot even be selected (for example a rowid alias on a
+    ``WITHOUT ROWID`` table) is rejected too.
+    """
+    quoted_table = quote_identifier(table)
+    quoted_expr = quote_identifier(expr)
+    try:
+        has_null = conn.execute(
+            f"SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_expr} IS NULL)"
+        ).fetchone()[0]
+        if has_null:
+            return False
+        has_dup = conn.execute(
+            f"SELECT EXISTS(SELECT 1 FROM {quoted_table} "
+            f"GROUP BY {quoted_expr} HAVING COUNT(*) > 1)"
+        ).fetchone()[0]
+    except sqlite3.Error:
+        return False
+    return not has_dup
 
 
 def rowid_alias(
@@ -102,9 +171,7 @@ def rowid_alias(
     """
     if _is_without_rowid(conn, table):
         return None
-    if columns is None:
-        columns = table_columns(conn, table)
-    declared = {str(col[1]).lower() for col in columns}
+    declared = _declared_column_names(conn, table, columns)
     for alias in ROWID_ALIASES:
         if alias not in declared:
             return alias
@@ -124,10 +191,26 @@ def row_identifier_column(
     """
     if columns is None:
         columns = table_columns(conn, table)
+    candidates: list[str] = []
     pk = primary_key_column(columns)
     if pk is not None:
-        return pk
-    return rowid_alias(conn, table, columns)
+        candidates.append(pk)
+    alias = rowid_alias(conn, table, columns)
+    if alias is not None and alias not in candidates:
+        candidates.append(alias)
+    # rowid_alias returns the first unshadowed alias; also consider later
+    # aliases in case the first fails data verification, e.g. a generated
+    # column named ``_rowid_`` -- normally already excluded by name, but the
+    # verification below is the real guard.)
+    if not _is_without_rowid(conn, table):
+        declared = _declared_column_names(conn, table, columns)
+        for extra in ROWID_ALIASES:
+            if extra not in declared and extra not in candidates:
+                candidates.append(extra)
+    for candidate in candidates:
+        if _candidate_is_unique(conn, table, candidate):
+            return candidate
+    return None
 
 
 def update_row_cell(
@@ -155,7 +238,11 @@ def update_row_cell(
         f"SET {quote_identifier(column)} = ? "
         f"WHERE {quote_identifier(ident)} = ?"
     )
-    conn.execute(sql, (value, row_id))
+    cur = conn.execute(sql, (value, row_id))
+    if cur.rowcount != 1:
+        raise ValueError(
+            "対象の行を1件だけ特定できませんでした。表示を更新してから再試行してください"
+        )
 
 
 def delete_row_ids(
@@ -182,7 +269,11 @@ def delete_row_ids(
         f"WHERE {quote_identifier(ident)} = ?"
     )
     for row_id in ids:
-        conn.execute(sql, (row_id,))
+        cur = conn.execute(sql, (row_id,))
+        if cur.rowcount != 1:
+            raise ValueError(
+                "対象の行を1件だけ特定できませんでした。表示を更新してから再試行してください"
+            )
     return len(ids)
 
 
